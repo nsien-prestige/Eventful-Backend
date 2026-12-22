@@ -20,7 +20,7 @@ async function bootstrap() {
 
   const envOrigins = (process.env.FRONTEND_URLS || process.env.FRONTEND_URL || '')
     .split(',')
-    .map((origin) => origin.trim())
+    .map((origin) => origin.trim().replace(/\/$/, ''))
     .filter(Boolean);
   const bodyLimit = process.env.REQUEST_BODY_LIMIT || '10mb';
 
@@ -32,8 +32,8 @@ async function bootstrap() {
       'http://127.0.0.1:4173',
       'http://localhost:3000',
       'http://127.0.0.1:3000',
-      'https://eventful-frontend-five.vercel.app/',
-      'https://eventful-frontend-heib.vercel.app/',
+      'https://eventful-frontend-five.vercel.app',
+      'https://eventful-frontend-heib.vercel.app',
       ...envOrigins,
     ]),
   );
