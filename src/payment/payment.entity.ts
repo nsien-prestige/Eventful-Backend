@@ -22,6 +22,13 @@ export class Payment {
     @Column()
         amount: number
 
+    // Nullable: orders made before tiers were priced server-side have neither.
+    @Column({ nullable: true })
+        ticketTier: string
+
+    @Column({ default: 1 })
+        quantity: number
+
     @Column({ unique: true })
         reference: string
 

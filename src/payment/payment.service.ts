@@ -1,4 +1,4 @@
-import { BadRequestException, Inject, Injectable, NotFoundException, UnauthorizedException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Inject, Injectable, Logger, NotFoundException, UnauthorizedException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Event, EventStatus } from 'src/events/events.entity';
 import { Repository } from 'typeorm';
@@ -12,6 +12,8 @@ import { User } from 'src/users/users.entity';
 
 @Injectable()
 export class PaymentService {
+    private readonly logger = new Logger(PaymentService.name)
+
     constructor(
         @Inject(CACHE_MANAGER)
         private cache: Cache,
@@ -25,32 +27,81 @@ export class PaymentService {
         @InjectRepository(EventAttendee)
         private eventAttendeeRepo: Repository<EventAttendee>,
 
-        // FIX 2: inject User repo so we can fetch the email
+        // The buyer's email for the gateway comes from here.
         @InjectRepository(User)
         private userRepo: Repository<User>
     ) {}
 
-    private getEventPrice(event: Event): number {
-        if (!event.tickets || event.tickets.length === 0) {
-            return 0;
+    /** Paystack refuses anything under one naira. */
+    private static readonly MINIMUM_AMOUNT_KOBO = 100
+
+    /** Tiers are stored on the event as jsonb: { name, price, quantity, isFree }. */
+    private findTier(event: Event, ticketTier: string) {
+        const matches = (event.tickets || []).filter(
+            candidate => String(candidate?.name ?? '').trim() === ticketTier.trim()
+        )
+
+        if (matches.length === 0) {
+            throw new BadRequestException('This ticket tier is not on sale for this event')
         }
 
-        const prices = event.tickets
-            .map(ticket => parseFloat(ticket.price || '0'))
-            .filter(price => !isNaN(price));
-
-        if (prices.length === 0) {
-            return 0;
+        // Two tiers of one name cannot be told apart, and the buyer was shown
+        // one of their prices: charging the other one is worse than refusing.
+        if (matches.length > 1) {
+            throw new BadRequestException('This event has more than one ticket tier with that name')
         }
 
-        return Math.min(...prices);
+        const tier = matches[0]
+
+        // Number(), not parseFloat(): '1,500' must be rejected, not read as 1.
+        const unitPrice = Number(tier.price ?? 0)
+
+        if (!Number.isFinite(unitPrice) || unitPrice * 100 < PaymentService.MINIMUM_AMOUNT_KOBO) {
+            throw new BadRequestException('This ticket tier cannot be paid for online')
+        }
+
+        // An unreadable quantity is not "unlimited": it is a tier nobody can
+        // safely sell. Absent or 0 still means no cap.
+        const stock = Number(tier.quantity ?? 0)
+
+        if (!Number.isFinite(stock) || stock < 0) {
+            throw new BadRequestException('This ticket tier is not on sale for this event')
+        }
+
+        // The stored name is the key everything else counts by, so whitespace in
+        // the request cannot open a second, uncounted tier.
+        return { name: String(tier.name).trim(), unitPrice, stock }
     }
 
-    async initPayment(eventId: string, userId: string) {
+    /**
+     * No per-tier sold counter is stored, so paid orders are the source of truth.
+     * Orders made before tiers were recorded have no tier, and are counted
+     * against every tier rather than being sold twice. One row back, whatever
+     * the event has sold.
+     */
+    private async soldInTier(eventId: string, ticketTier: string): Promise<number> {
+        const { sold } = await this.paymentRepo
+            .createQueryBuilder('payment')
+            .select('COALESCE(SUM(payment.quantity), 0)', 'sold')
+            .where('payment.eventId = :eventId', { eventId })
+            .andWhere('payment.status = :status', { status: PaymentStatus.SUCCESS })
+            .andWhere('(payment.ticketTier = :tier OR payment.ticketTier IS NULL)', { tier: ticketTier })
+            .getRawOne()
+
+        return Number(sold) || 0
+    }
+
+    async initPayment(eventId: string, userId: string, ticketTier: string) {
         const event = await this.eventRepo.findOne({ where: { id: eventId } })
 
         if (!event) {
             throw new NotFoundException('Event not found')
+        }
+
+        // The webhook refuses a non-ACTIVE event after the money has moved, so
+        // the paid path has to check it here, as free registration does.
+        if (event.status !== EventStatus.ACTIVE) {
+            throw new BadRequestException('This event is not open for bookings')
         }
 
         const existingPayment = await this.paymentRepo.findOne({
@@ -65,7 +116,16 @@ export class PaymentService {
             throw new BadRequestException('You have already paid for this event')
         }
 
-        // FIX 2: fetch the actual user so we have their email for Paystack
+        const { name, unitPrice, stock } = this.findTier(event, ticketTier)
+
+        // Short-circuited on purpose: an uncapped tier asks the database nothing.
+        const soldOut = stock > 0 && (await this.soldInTier(eventId, name)) >= stock
+
+        if (soldOut) {
+            throw new BadRequestException('This ticket tier is sold out')
+        }
+
+        // Paystack needs the buyer's email, which only the user row has.
         const user = await this.userRepo.findOne({ where: { id: userId } })
 
         if (!user) {
@@ -74,24 +134,33 @@ export class PaymentService {
 
         const reference = `EVT_${Date.now()}_${userId}`
 
-        const eventPrice = this.getEventPrice(event);
+        // One ticket per order; kobo, rounded so a price in naira kobo cannot
+        // send a fractional amount.
+        const amount = Math.round(unitPrice * 100)
+
+        // amount is an int4 column; a mistyped tier price would otherwise 500 on save.
+        if (amount > 2_000_000_000) {
+            throw new BadRequestException('This order is too large to pay for online')
+        }
 
         const payment = this.paymentRepo.create({
             user: { id: userId },
             event: { id: eventId },
-            amount: eventPrice * 100, // stored in kobo
+            amount,
+            ticketTier: name,
+            quantity: 1,
             reference
         })
 
         await this.paymentRepo.save(payment)
 
-        // Initialize Paystack — now using real user email
         const res = await axios.post(
             'https://api.paystack.co/transaction/initialize', 
 
             {
-                email: user.email,       // FIX 2: use fetched user email
-                amount: eventPrice * 100, // kobo
+                email: user.email,
+                amount,                  // kobo, priced on the server
+                currency: 'NGN',         // stated, so the webhook can insist on it
                 reference,
             },
         
@@ -109,11 +178,20 @@ export class PaymentService {
         }
     }
 
-    async verifyPayment(reference: string) {
-        const payment = await this.paymentRepo.findOne({ where: { reference }})
+    async verifyPayment(reference: string, userId: string) {
+        const payment = await this.paymentRepo.findOne({
+            where: { reference },
+            relations: ['user']
+        })
 
         if (!payment) {
             throw new NotFoundException('Payment not found')
+        }
+
+        // A reference travels in callback URLs and browser history, so holding
+        // one is not the same as owning the order.
+        if (payment.user?.id !== userId) {
+            throw new ForbiddenException('This payment belongs to another account')
         }
 
         const res = await axios.get(
@@ -137,9 +215,18 @@ export class PaymentService {
 
         if (payload.event !== 'charge.success') return
         
-        const { reference, amount } = payload.data
+        const { reference, amount, currency, status } = payload.data
 
-        // FIX 4: load event with creator relation so cache.del works
+        // The amount alone only means something in the currency it was charged
+        // in, and only once the gateway says it settled. Neither can turn true
+        // later, so this returns rather than throwing: a 500 would only have
+        // Paystack retry a charge that can never pass.
+        if (currency !== 'NGN' || status !== 'success') {
+            this.logger.warn(`Charge ignored: currency ${currency}, status ${status}`)
+            return
+        }
+
+        // creator comes along so the analytics cache key can be built
         const payment = await this.paymentRepo.findOne({
             where: { reference },
             relations: ['event', 'event.creator', 'user']
@@ -147,17 +234,26 @@ export class PaymentService {
 
         if (!payment) return
 
-        // FIX 3: both values are in kobo — compare directly
+        // Both values are in kobo, so they compare directly.
         if (payment.amount !== amount) {
             throw new Error('Amount mismatch');
         }
 
-        if (payment.event.status !== EventStatus.ACTIVE) return
-
         if (payment.status === PaymentStatus.SUCCESS) return
 
-        payment.status = PaymentStatus.SUCCESS
-        await this.paymentRepo.save(payment)
+        // The event closed between init and settlement. The charge went
+        // through, so record that it was dropped instead of leaving a settled
+        // order looking unfinished for ever. Refunds are handled off-system.
+        if (payment.event.status !== EventStatus.ACTIVE) {
+            payment.status = PaymentStatus.FAILED
+            await this.paymentRepo.save(payment)
+
+            // Ids only: the reference carries the buyer's user id.
+            this.logger.warn(
+                `Settled payment ${payment.id} dropped: event ${payment.event.id} is ${payment.event.status}`
+            )
+            return
+        }
 
         const alreadyAttending = await this.eventAttendeeRepo.findOne({
             where: {
@@ -166,25 +262,31 @@ export class PaymentService {
             }
         })
 
-        if (alreadyAttending) return
+        // The ticket is created before the payment is marked SUCCESS: a failure
+        // here leaves the order PENDING, so Paystack's retry can still finish it.
+        // Marking it first would make every retry a no-op and strand a paying
+        // buyer with no ticket.
+        if (!alreadyAttending) {
+            // qrHash is NOT NULL and the scanner recomputes it from the id, so
+            // the id is chosen here and both go in with the one insert.
+            const id = crypto.randomUUID()
 
-        const attendee = await this.eventAttendeeRepo.save(
-            this.eventAttendeeRepo.create({ 
+            // insert(), not save(): the row is new, and save() with a primary
+            // key already set reads as an update.
+            await this.eventAttendeeRepo.insert({
+                id,
                 user: payment.user,
-                event: payment.event
+                event: payment.event,
+                qrHash: crypto
+                    .createHmac('sha256', process.env.QR_SECRET!)
+                    .update(id)
+                    .digest('hex')
             })
-        )
+        }
 
-        const qrHash = crypto
-            .createHmac('sha256', process.env.QR_SECRET!)
-            .update(attendee.id)
-            .digest('hex')
+        payment.status = PaymentStatus.SUCCESS
+        await this.paymentRepo.save(payment)
 
-        attendee.qrHash = qrHash
-
-        await this.eventAttendeeRepo.save(attendee)
-
-        // FIX 4: creator is now loaded via the relation above
         await this.cache.del(`analytics:creator:${payment.event.creator.id}`);
     }
 
@@ -194,7 +296,11 @@ export class PaymentService {
             .update(rawBody)
             .digest('hex')
 
-        if (hash !== signature) {
+        // Constant-time: a plain !== leaks how much of the digest matched.
+        const expected = Buffer.from(hash, 'utf8')
+        const given = Buffer.from(signature ?? '', 'utf8')
+
+        if (expected.length !== given.length || !crypto.timingSafeEqual(expected, given)) {
             throw new UnauthorizedException('Invalid Webhook Signature')
         }
     }

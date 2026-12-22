@@ -24,7 +24,7 @@ export class PaymentController {
         @Body() dto: InitPaymentDTO,
         @Req() req
     ) {
-        return this.paymentService.initPayment(dto.eventId, req.user.userId)
+        return this.paymentService.initPayment(dto.eventId, req.user.userId, dto.ticketTier)
     }
 
     @Get('verify/:reference')
@@ -37,7 +37,7 @@ export class PaymentController {
         description: 'Payment reference returned from Paystack',
         example: 'paystack_ref_123456'
     })
-        verifyPayment(@Param('reference') reference: string) {
-            return this.paymentService.verifyPayment(reference)
+        verifyPayment(@Param('reference') reference: string, @Req() req) {
+            return this.paymentService.verifyPayment(reference, req.user.userId)
         }
 }

@@ -1,8 +1,10 @@
+import { SkipThrottle } from '@nestjs/throttler';
 import { Body, Controller, Headers, Post, Req } from '@nestjs/common';
 import { PaymentService } from 'src/payment/payment.service';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 
 
+@SkipThrottle()
 @ApiTags('Webhooks')
 @Controller('webhooks')
 export class WebhooksController {

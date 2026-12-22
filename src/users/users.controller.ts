@@ -15,7 +15,6 @@ export class UsersController {
     })
     @Get('profile')
         getProfile(@Req() req) {
-            console.log('REQ.USER:', req.user);
             return req.user
         }
 }

@@ -35,7 +35,7 @@ describe('PaymentController', () => {
   });
 
   it('should initialize payment', async () => {
-    const dto = { eventId: 'event1' };
+    const dto = { eventId: 'event1', ticketTier: 'VIP' };
     const req = { user: { userId: 'user1' } };
 
     mockPaymentService.initPayment.mockResolvedValue({
@@ -45,7 +45,7 @@ describe('PaymentController', () => {
 
     const result = await controller.initPayment(dto as any, req);
 
-    expect(service.initPayment).toHaveBeenCalledWith('event1', 'user1');
+    expect(service.initPayment).toHaveBeenCalledWith('event1', 'user1', 'VIP');
     expect(result.reference).toBe('ref');
   });
 
@@ -55,9 +55,9 @@ describe('PaymentController', () => {
       gatewayStatus: 'success',
     });
 
-    const result = await controller.verifyPayment('ref');
+    const result = await controller.verifyPayment('ref', { user: { userId: 'user1' } });
 
-    expect(service.verifyPayment).toHaveBeenCalledWith('ref');
+    expect(service.verifyPayment).toHaveBeenCalledWith('ref', 'user1');
     expect(result.gatewayStatus).toBe('success');
   });
 });
