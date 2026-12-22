@@ -1,3 +1,4 @@
+import { Throttle, minutes } from '@nestjs/throttler';
 import { Controller, Post, Body } from '@nestjs/common';
 import { AuthService } from './auth.service';
 import { LoginDto } from './dto/login.dto';
@@ -5,6 +6,7 @@ import { SignupDto } from './dto/signup.dto';
 import { ApiBody, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 
 @ApiTags('Auth')
+@Throttle({ default: { limit: 10, ttl: minutes(1) } })
 @Controller('auth')
 export class AuthController {
     constructor(private authService: AuthService) {}

@@ -11,10 +11,13 @@ import { AnalyticsModule } from './analytics/analytics.module';
 import { CacheModule } from '@nestjs/cache-manager'
 import { TicketsModule } from './tickets/tickets.module';
 import { NotificationsModule } from './notifications/notifications.module';
-import * as redisStore from 'cache-manager-ioredis-yet'
+import { createKeyv } from '@keyv/redis'
 import 'dotenv/config'
 import { ScheduleModule } from '@nestjs/schedule';
-import { ThrottlerModule } from '@nestjs/throttler';
+import { ThrottlerGuard, ThrottlerModule, minutes, seconds } from '@nestjs/throttler';
+import { APP_GUARD } from '@nestjs/core';
+
+const isHostedDatabase = Boolean(process.env.DATABASE_URL);
 
 @Module({
   imports: [
@@ -28,27 +31,35 @@ import { ThrottlerModule } from '@nestjs/throttler';
       password: process.env.DB_PASSWORD || 'password',
       database: process.env.DB_NAME || 'eventful',
 
-      ssl: process.env.DATABASE_URL
-        ? { rejectUnauthorized: false }
+      ssl: isHostedDatabase
+        ? { rejectUnauthorized: process.env.DB_SSL_REJECT_UNAUTHORIZED !== 'false' }
         : false,
 
       autoLoadEntities: true,
-      synchronize: true,
+      // Auto-sync can drop columns, so a hosted database must opt in.
+      synchronize: process.env.DB_SYNCHRONIZE
+        ? process.env.DB_SYNCHRONIZE === 'true'
+        : !isHostedDatabase,
     }),
 
     CacheModule.register({
       isGlobal: true,
-      store: redisStore,
-      host: 'localhost',
-      port: 6379,
-      ttl: 60
+      // Without REDIS_URL the cache is kept in memory. Fail fast so that
+      // requests skip the cache, rather than hang, while Redis is down.
+      stores: process.env.REDIS_URL
+        ? createKeyv(
+            { url: process.env.REDIS_URL, disableOfflineQueue: true },
+            { connectionTimeout: seconds(1) },
+          )
+        : undefined,
+      ttl: minutes(1)
     }),
 
     ThrottlerModule.forRoot({
       throttlers: [
         {
           name: 'default',
-          ttl: 60,
+          ttl: minutes(1),
           limit: 100
         }
       ]
@@ -66,6 +77,6 @@ import { ThrottlerModule } from '@nestjs/throttler';
     NotificationsModule
   ],
   controllers: [AppController],
-  providers: [AppService],
+  providers: [AppService, { provide: APP_GUARD, useClass: ThrottlerGuard }],
 })
 export class AppModule {}

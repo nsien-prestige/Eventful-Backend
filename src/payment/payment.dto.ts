@@ -1,5 +1,5 @@
 import { ApiProperty } from "@nestjs/swagger";
-import { IsUUID } from "class-validator";
+import { IsNotEmpty, IsString, MaxLength, IsUUID } from "class-validator";
 
 export class InitPaymentDTO {
     @ApiProperty({
@@ -8,4 +8,14 @@ export class InitPaymentDTO {
     })
     @IsUUID()
     eventId: string
+
+    // One ticket per order until the attendee model can hold more than one.
+    @ApiProperty({
+        description: 'Name of the ticket tier being bought, as stored on the event',
+        example: 'VIP'
+    })
+    @IsString()
+    @IsNotEmpty()
+    @MaxLength(100)
+    ticketTier: string
 }

@@ -95,7 +95,7 @@ export class EventsService {
 
         const events = await this.eventRepo.find()
 
-        await this.cache.set(cacheKey, events, 120)
+        await this.cache.set(cacheKey, events, 120_000)
         return events
     }
 

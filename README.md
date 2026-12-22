@@ -57,6 +57,15 @@ $ npm run test:e2e
 $ npm run test:cov
 ```
 
+## Security settings
+
+| Variable | Default | What it does |
+|---|---|---|
+| `DB_SYNCHRONIZE` | `false` when `DATABASE_URL` is set, otherwise `true` | Lets TypeORM change tables to match the entities. It can drop columns, so in production turn it on only to create or change tables, then turn it off. |
+| `DB_SSL_REJECT_UNAUTHORIZED` | `true` | Checks the database certificate when `DATABASE_URL` is set. If your provider uses its own CA, point `NODE_EXTRA_CA_CERTS` at its certificate. Set this to `false` only if there is no CA to download. An `sslmode` in `DATABASE_URL` overrides this setting. |
+| `REDIS_URL` | unset (cache in memory) | Redis server for the shared cache. |
+| `TRUST_PROXY_HOPS` | `1` | Number of proxies in front of the app. Set it to `0` if visitors connect directly, or they can fake their IP and avoid rate limits. |
+
 ## Deployment
 
 When you're ready to deploy your NestJS application to production, there are some key steps you can take to ensure it runs as efficiently as possible. Check out the [deployment documentation](https://docs.nestjs.com/deployment) for more information.
