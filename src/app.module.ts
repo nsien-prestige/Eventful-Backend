@@ -61,6 +61,13 @@ const isHostedDatabase = Boolean(process.env.DATABASE_URL);
           name: 'default',
           ttl: minutes(1),
           limit: 100
+        },
+        // Named, because @Throttle keys by throttler name: one that is not
+        // configured here silently falls back to the default limit.
+        {
+          name: 'scan',
+          ttl: minutes(1),
+          limit: 5
         }
       ]
     }),

@@ -6,6 +6,7 @@ import { Payment, PaymentStatus } from './payment.entity';
 import { EventAttendee } from 'src/events/events-entity.entity';
 import { User } from 'src/users/users.entity';
 import { CACHE_MANAGER } from '@nestjs/cache-manager';
+import { NotificationsService } from 'src/notifications/notifications.service';
 import axios from 'axios';
 import * as crypto from 'crypto';
 import { BadRequestException, ForbiddenException, NotFoundException, UnauthorizedException } from '@nestjs/common';
@@ -43,6 +44,10 @@ describe('PaymentService', () => {
     del: jest.fn(),
   };
 
+  const mockNotifications = {
+    sendTicketEmail: jest.fn(),
+  };
+
   /** Prices are stored as strings by the create form, cheapest tier first. */
   const tieredEvent = {
     id: "event1",
@@ -63,6 +68,7 @@ describe('PaymentService', () => {
         { provide: getRepositoryToken(EventAttendee), useValue: mockAttendeeRepo },
         { provide: getRepositoryToken(User), useValue: mockUserRepo },
         { provide: CACHE_MANAGER, useValue: mockCache },
+        { provide: NotificationsService, useValue: mockNotifications },
       ],
     }).compile();
 
@@ -264,6 +270,55 @@ describe('PaymentService', () => {
       expect(axios.post).not.toHaveBeenCalled();
     });
 
+    describe('callback_url', () => {
+      /** What Paystack was told to send the buyer back to. */
+      function sentCallback() {
+        return (axios.post as jest.Mock).mock.calls[0][1].callback_url;
+      }
+
+      afterEach(() => {
+        delete process.env.FRONTEND_URL;
+        delete process.env.FRONTEND_URLS;
+      });
+
+      it('should send the caller back to the site they came from', async () => {
+        stubBuyer();
+        process.env.FRONTEND_URL = 'https://eventful.test';
+
+        await service.initPayment('event1', 'user1', 'VIP', 'http://localhost:5173');
+
+        expect(sentCallback()).toBe('http://localhost:5173/payment/callback');
+      });
+
+      it('should ignore an origin that is not allowed', async () => {
+        stubBuyer();
+        process.env.FRONTEND_URL = 'https://eventful.test';
+
+        await service.initPayment('event1', 'user1', 'VIP', 'https://evil.test');
+
+        expect(sentCallback()).toBe('https://eventful.test/payment/callback');
+      });
+
+      it('should fall back to the configured site when no origin is sent', async () => {
+        stubBuyer();
+        process.env.FRONTEND_URLS = 'https://eventful.test/,https://other.test';
+
+        await service.initPayment('event1', 'user1', 'VIP');
+
+        // Trailing slash stripped, first entry wins.
+        expect(sentCallback()).toBe('https://eventful.test/payment/callback');
+      });
+
+      it('should omit the callback when nothing is configured', async () => {
+        stubBuyer();
+
+        await service.initPayment('event1', 'user1', 'VIP', 'https://evil.test');
+
+        // Paystack then uses the dashboard setting, as it does today.
+        expect((axios.post as jest.Mock).mock.calls[0][1]).not.toHaveProperty('callback_url');
+      });
+    });
+
     it('should tell the gateway which currency it is charging', async () => {
       stubBuyer();
 
@@ -337,10 +392,11 @@ describe('PaymentService', () => {
       ).rejects.toThrow(NotFoundException);
     });
 
-    it('should return verification result', async () => {
+    it('should return verification result with the event to open', async () => {
       mockPaymentRepo.findOne.mockResolvedValue({
         status: PaymentStatus.SUCCESS,
         user: { id: 'user1' },
+        event: { id: 'event1', publicId: 'moonrise', title: 'Moonrise' },
       });
 
       (axios.get as jest.Mock).mockResolvedValue({
@@ -349,13 +405,18 @@ describe('PaymentService', () => {
 
       const result = await service.verifyPayment('ref', 'user1');
 
-      expect(result.gatewayStatus).toBe('success');
+      expect(result).toEqual({
+        paymentStatus: PaymentStatus.SUCCESS,
+        gatewayStatus: 'success',
+        event: { id: 'event1', publicId: 'moonrise' },
+      });
     });
 
     it('should refuse a reference that belongs to another buyer', async () => {
       mockPaymentRepo.findOne.mockResolvedValue({
         status: PaymentStatus.SUCCESS,
         user: { id: 'user1' },
+        event: { id: 'event1', publicId: 'moonrise' },
       });
 
       await expect(
@@ -377,12 +438,14 @@ describe('PaymentService', () => {
         reference: 'ref',
         amount: 5_000_000,
         status: PaymentStatus.PENDING,
-        user: { id: 'user1' },
+        ticketTier: 'VIP',
+        user: { id: 'user1', email: 'buyer@test.com' },
         event: { id: 'event1', status: EventStatus.ACTIVE, creator: { id: 'creator1' } },
       });
       mockPaymentRepo.save.mockResolvedValue({});
       mockAttendeeRepo.findOne.mockResolvedValue(null);
       mockAttendeeRepo.insert.mockResolvedValue({});
+      mockNotifications.sendTicketEmail.mockResolvedValue(undefined);
     }
 
     /** The webhook is called with the signature of its own body. */
@@ -457,6 +520,54 @@ describe('PaymentService', () => {
 
       await signedCall({ ...charge, data: { ...charge.data, status: 'abandoned' } });
       expect(mockAttendeeRepo.insert).not.toHaveBeenCalled();
+    });
+
+    it('should settle the order before it waits on any mail server', async () => {
+      stubPaidOrder();
+      const order: string[] = [];
+      mockPaymentRepo.save.mockImplementation(() => {
+        order.push('save');
+        return Promise.resolve({});
+      });
+      mockNotifications.sendTicketEmail.mockImplementation(() => {
+        order.push('email');
+        return Promise.resolve(undefined);
+      });
+
+      await signedCall(charge);
+
+      // SMTP between the insert and the status write widens the window where a
+      // paid buyer has a ticket and an order that still reads PENDING.
+      expect(order).toEqual(['save', 'email']);
+    });
+
+    it('should email the ticket once it is issued', async () => {
+      stubPaidOrder();
+
+      await signedCall(charge);
+
+      const attendee = mockAttendeeRepo.insert.mock.calls[0][0];
+      expect(mockNotifications.sendTicketEmail).toHaveBeenCalledWith(
+        expect.objectContaining({
+          to: 'buyer@test.com',
+          attendeeId: attendee.id,
+          qrHash: attendee.qrHash,
+          tier: 'VIP',
+          event: expect.objectContaining({ id: 'event1' }),
+        }),
+      );
+    });
+
+    it('should still issue the ticket when the email fails', async () => {
+      stubPaidOrder();
+      mockNotifications.sendTicketEmail.mockRejectedValue(new Error('smtp down'));
+
+      await signedCall(charge);
+
+      expect(mockAttendeeRepo.insert).toHaveBeenCalledTimes(1);
+      expect(mockPaymentRepo.save).toHaveBeenCalledWith(
+        expect.objectContaining({ status: PaymentStatus.SUCCESS }),
+      );
     });
 
     it('should mark a charge for a closed event instead of dropping it', async () => {

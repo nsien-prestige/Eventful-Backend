@@ -36,7 +36,7 @@ describe('PaymentController', () => {
 
   it('should initialize payment', async () => {
     const dto = { eventId: 'event1', ticketTier: 'VIP' };
-    const req = { user: { userId: 'user1' } };
+    const req = { user: { userId: 'user1' }, headers: { origin: 'http://localhost:5173' } };
 
     mockPaymentService.initPayment.mockResolvedValue({
       authorizationUrl: 'url',
@@ -45,7 +45,12 @@ describe('PaymentController', () => {
 
     const result = await controller.initPayment(dto as any, req);
 
-    expect(service.initPayment).toHaveBeenCalledWith('event1', 'user1', 'VIP');
+    expect(service.initPayment).toHaveBeenCalledWith(
+      'event1',
+      'user1',
+      'VIP',
+      'http://localhost:5173',
+    );
     expect(result.reference).toBe('ref');
   });
 
