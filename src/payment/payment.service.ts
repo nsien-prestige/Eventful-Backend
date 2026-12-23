@@ -9,6 +9,9 @@ import { EventAttendee } from 'src/events/events-entity.entity';
 import 'dotenv/config'
 import { Cache, CACHE_MANAGER } from '@nestjs/cache-manager';
 import { User } from 'src/users/users.entity';
+import { NotificationsService } from 'src/notifications/notifications.service';
+import { issueQrHash } from 'src/tickets/ticket-qr';
+import { frontendBaseUrl, isAllowedOrigin } from 'src/config/allowed-origins';
 
 @Injectable()
 export class PaymentService {
@@ -29,7 +32,9 @@ export class PaymentService {
 
         // The buyer's email for the gateway comes from here.
         @InjectRepository(User)
-        private userRepo: Repository<User>
+        private userRepo: Repository<User>,
+
+        private notifications: NotificationsService
     ) {}
 
     /** Paystack refuses anything under one naira. */
@@ -91,7 +96,19 @@ export class PaymentService {
         return Number(sold) || 0
     }
 
-    async initPayment(eventId: string, userId: string, ticketTier: string) {
+    /**
+     * Where Paystack sends the buyer back to. The request's own origin when it
+     * is one of ours, else the configured site; never a value from the body,
+     * and nothing at all when neither is known — Paystack then falls back to
+     * the dashboard setting.
+     */
+    private callbackUrl(origin?: string): string | undefined {
+        const base = isAllowedOrigin(origin) ? origin! : frontendBaseUrl()
+
+        return base ? `${base}/payment/callback` : undefined
+    }
+
+    async initPayment(eventId: string, userId: string, ticketTier: string, origin?: string) {
         const event = await this.eventRepo.findOne({ where: { id: eventId } })
 
         if (!event) {
@@ -154,6 +171,8 @@ export class PaymentService {
 
         await this.paymentRepo.save(payment)
 
+        const callbackUrl = this.callbackUrl(origin)
+
         const res = await axios.post(
             'https://api.paystack.co/transaction/initialize', 
 
@@ -162,6 +181,8 @@ export class PaymentService {
                 amount,                  // kobo, priced on the server
                 currency: 'NGN',         // stated, so the webhook can insist on it
                 reference,
+                // Spread, so an unknown site leaves the key out entirely.
+                ...(callbackUrl ? { callback_url: callbackUrl } : {}),
             },
         
             {
@@ -181,7 +202,7 @@ export class PaymentService {
     async verifyPayment(reference: string, userId: string) {
         const payment = await this.paymentRepo.findOne({
             where: { reference },
-            relations: ['user']
+            relations: ['user', 'event']
         })
 
         if (!payment) {
@@ -206,7 +227,13 @@ export class PaymentService {
 
         return {
             paymentStatus: payment.status,
-            gatewayStatus: res.data.data.status
+            gatewayStatus: res.data.data.status,
+            // The ticket page is reached by publicId; the id is what the QR
+            // endpoint takes. Null rather than a 500 if the event is gone: the
+            // buyer's callback page handles that.
+            event: payment.event
+                ? { id: payment.event.id, publicId: payment.event.publicId }
+                : null
         }
     }
 
@@ -250,7 +277,7 @@ export class PaymentService {
 
             // Ids only: the reference carries the buyer's user id.
             this.logger.warn(
-                `Settled payment ${payment.id} dropped: event ${payment.event.id} is ${payment.event.status}`
+                `Settled payment ${payment.id} dropped: event ${payment.event?.id} is ${payment.event?.status}`
             )
             return
         }
@@ -266,10 +293,13 @@ export class PaymentService {
         // here leaves the order PENDING, so Paystack's retry can still finish it.
         // Marking it first would make every retry a no-op and strand a paying
         // buyer with no ticket.
+        let issued: { id: string, qrHash: string } | null = null
+
         if (!alreadyAttending) {
             // qrHash is NOT NULL and the scanner recomputes it from the id, so
             // the id is chosen here and both go in with the one insert.
             const id = crypto.randomUUID()
+            const qrHash = issueQrHash(id)
 
             // insert(), not save(): the row is new, and save() with a primary
             // key already set reads as an update.
@@ -277,15 +307,30 @@ export class PaymentService {
                 id,
                 user: payment.user,
                 event: payment.event,
-                qrHash: crypto
-                    .createHmac('sha256', process.env.QR_SECRET!)
-                    .update(id)
-                    .digest('hex')
+                qrHash
             })
+
+            issued = { id, qrHash }
         }
 
         payment.status = PaymentStatus.SUCCESS
         await this.paymentRepo.save(payment)
+
+        // After the order is settled, and not awaited: SMTP between the insert
+        // and this write would widen the window where a buyer holds a ticket
+        // for an order that still reads PENDING. sendTicketEmail swallows its
+        // own failures, and the catch is not dead code: an unawaited promise
+        // that rejects takes the process down, so this is what keeps a mailer
+        // that breaks its contract from costing a settled order its ticket.
+        if (issued) {
+            void this.notifications.sendTicketEmail({
+                to: payment.user.email,
+                attendeeId: issued.id,
+                qrHash: issued.qrHash,
+                tier: payment.ticketTier || 'Free',
+                event: payment.event
+            }).catch(() => undefined)
+        }
 
         await this.cache.del(`analytics:creator:${payment.event.creator.id}`);
     }

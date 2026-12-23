@@ -6,6 +6,7 @@ import { Payment } from './payment.entity';
 import { Event } from 'src/events/events.entity';
 import { EventAttendee } from 'src/events/events-entity.entity';
 import { User } from 'src/users/users.entity';
+import { NotificationsModule } from 'src/notifications/notifications.module';
 
 @Module({
   imports : [
@@ -14,7 +15,8 @@ import { User } from 'src/users/users.entity';
       Event,
       EventAttendee,
       User
-    ])
+    ]),
+    NotificationsModule
   ],
   controllers: [PaymentController],
   providers: [PaymentService],

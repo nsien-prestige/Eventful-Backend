@@ -11,9 +11,20 @@ import { JwtService } from '@nestjs/jwt';
 import { ConflictException, ForbiddenException, NotFoundException } from '@nestjs/common';
 import { EventStatus } from './events.entity';
 import { UserRole } from 'src/auth/enums/role.enum';
+import { issueQrHash } from 'src/tickets/ticket-qr';
 
 describe('EventsService', () => {
   let service: EventsService;
+
+  const savedQrSecret = process.env.QR_SECRET;
+
+  beforeAll(() => {
+    process.env.QR_SECRET = 'test-qr-secret';
+  });
+
+  afterAll(() => {
+    process.env.QR_SECRET = savedQrSecret;
+  });
 
   const mockEventRepo = {
     create: jest.fn(),
@@ -46,6 +57,7 @@ describe('EventsService', () => {
 
   const mockNotificationsService = {
     scheduleReminders: jest.fn(),
+    sendTicketEmail: jest.fn(),
   };
 
   const mockJwtService = {
@@ -147,6 +159,47 @@ describe('EventsService', () => {
       await expect(
         service.attendEvent('event1', 'user1'),
       ).rejects.toThrow(ConflictException);
+    });
+
+    /** An open event with room, and a registrant with an address. */
+    function stubFreeEvent() {
+      mockEventRepo.findOne.mockResolvedValue({
+        id: 'event1',
+        status: EventStatus.ACTIVE,
+        date: new Date('2027-01-01T19:00:00Z'),
+        publicId: 'moonrise',
+        title: 'Moonrise',
+      });
+      mockAttendeeRepo.findOne.mockResolvedValue(null);
+      mockAttendeeRepo.create.mockImplementation((attendee) => attendee);
+      mockAttendeeRepo.save.mockImplementation((attendee) => Promise.resolve(attendee));
+      mockUserRepo.findOne.mockResolvedValue({ id: 'user1', email: 'free@test.com' });
+      mockNotificationsService.sendTicketEmail.mockResolvedValue(undefined);
+    }
+
+    /** Free and paid tickets must carry the hash the scanner recomputes. */
+    it('should store the scannable hash of its own id', async () => {
+      stubFreeEvent();
+
+      const attendance = await service.attendEvent('event1', 'user1');
+
+      expect(attendance.id).toEqual(expect.any(String));
+      expect(attendance.qrHash).toBe(issueQrHash(attendance.id));
+    });
+
+    it('should email the free ticket with the stored hash', async () => {
+      stubFreeEvent();
+
+      const attendance = await service.attendEvent('event1', 'user1');
+
+      expect(mockNotificationsService.sendTicketEmail).toHaveBeenCalledWith(
+        expect.objectContaining({
+          to: 'free@test.com',
+          attendeeId: attendance.id,
+          qrHash: attendance.qrHash,
+          tier: 'Free',
+        }),
+      );
     });
   });
 

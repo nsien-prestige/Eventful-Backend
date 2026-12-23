@@ -24,7 +24,12 @@ export class PaymentController {
         @Body() dto: InitPaymentDTO,
         @Req() req
     ) {
-        return this.paymentService.initPayment(dto.eventId, req.user.userId, dto.ticketTier)
+        return this.paymentService.initPayment(
+            dto.eventId,
+            req.user.userId,
+            dto.ticketTier,
+            req.headers?.origin
+        )
     }
 
     @Get('verify/:reference')

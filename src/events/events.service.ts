@@ -6,7 +6,8 @@ import { Event, EventStatus } from './events.entity';
 import { EventAttendee } from './events-entity.entity';
 import { Cache, CACHE_MANAGER } from '@nestjs/cache-manager';
 import { NotificationsService } from 'src/notifications/notifications.service';
-import { randomBytes } from 'crypto';
+import { randomBytes, randomUUID } from 'crypto';
+import { issueQrHash } from 'src/tickets/ticket-qr';
 import { User } from 'src/users/users.entity';
 import { UserRole } from 'src/auth/enums/role.enum';
 import { JwtService } from '@nestjs/jwt';
@@ -138,13 +139,34 @@ export class EventsService {
             }
         }
 
-        const attendance = this.attendeeRepo.create({
-            user: { id: userId },
-            event: { id: eventId },
-            qrHash: randomBytes(16).toString('hex')
-        });
+        // The id is chosen here because the hash is the HMAC of it, and the
+        // scanner recomputes that: a random hash can never be scanned.
+        const attendeeId = randomUUID();
 
-        await this.attendeeRepo.save(attendance);
+        const saved = await this.attendeeRepo.save(
+            this.attendeeRepo.create({
+                id: attendeeId,
+                user: { id: userId },
+                event: { id: eventId },
+                qrHash: issueQrHash(attendeeId)
+            })
+        );
+
+        const attendeeUser = await this.userRepo.findOne({ where: { id: userId } });
+
+        if (attendeeUser) {
+            // Not awaited, and it swallows its own failures: the ticket exists,
+            // so the registrant must not wait on a mail server to hear so. The
+            // catch is not dead code — an unawaited rejection would take the
+            // process down if the mailer ever broke that contract.
+            void this.notificationsService.sendTicketEmail({
+                to: attendeeUser.email,
+                attendeeId: saved.id,
+                qrHash: saved.qrHash,
+                tier: 'Free',
+                event
+            }).catch(() => undefined);
+        }
 
         const reminderTime = new Date(event.date);
         reminderTime.setHours(reminderTime.getHours() - 24);
@@ -155,7 +177,7 @@ export class EventsService {
             reminderTime
         );
 
-        return attendance;
+        return saved;
     }
 
     async getAttendees(eventId: string, creatorId: string) {
