@@ -5,8 +5,9 @@ import { EventAttendee } from 'src/events/events-entity.entity';
 import { Repository } from 'typeorm';
 import * as crypto from 'crypto'
 import { InjectRepository } from '@nestjs/typeorm';
-import { Payment, PaymentStatus } from 'src/payment/payment.entity';
+import { FREE_TIER, Payment, PaymentStatus } from 'src/payment/payment.entity';
 import { issueQrHash, ticketCode, ticketQrDataUrl } from './ticket-qr';
+import { TicketsService } from './tickets.service';
 import { Throttle, minutes } from '@nestjs/throttler';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { JwtAuthGuard } from 'src/auth/guards/auth.guard';
@@ -24,11 +25,27 @@ export class TicketsController {
         private attendeeRepo: Repository<EventAttendee>,
 
         @InjectRepository(Payment)
-        private paymentRepo: Repository<Payment>
+        private paymentRepo: Repository<Payment>,
+
+        private tickets: TicketsService
     ) {}
 
+    // Declared before ':eventId/qr', so 'mine' is never read as an event id.
+    @Get('mine')
+    @Roles(UserRole.EVENTEE, UserRole.CREATOR)
+    @ApiOperation({
+        summary: 'My tickets',
+        description: 'Every event the caller holds a ticket for, upcoming first'
+    })
+    @Throttle({ default: { limit: 30, ttl: minutes(1) } })
+        myTickets(@Req() req) {
+            return this.tickets.listForUser(req.user.userId)
+        }
+
     @Get(':eventId/qr')
-    @Roles(UserRole.EVENTEE)
+    // The same pair as 'mine': a creator-role holder saw its ticket listed
+    // there and then got a 403 opening it.
+    @Roles(UserRole.EVENTEE, UserRole.CREATOR)
     @ApiOperation({
         summary: 'My ticket for an event',
         description: 'The holder\'s own ticket: QR image, short code, tier and the event it admits to'
@@ -75,7 +92,7 @@ export class TicketsController {
                 qrDataUrl: await ticketQrDataUrl(attendee.id, attendee.qrHash),
                 scannedAt: attendee.scannedAt,
                 email: attendee.user.email,
-                tier: payment?.ticketTier || 'Free',
+                tier: payment?.ticketTier || FREE_TIER,
                 event: {
                     id: event.id,
                     publicId: event.publicId,

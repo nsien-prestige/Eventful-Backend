@@ -3,6 +3,12 @@ import { getRepositoryToken } from '@nestjs/typeorm';
 import { NotificationsService } from './notifications.service';
 import { Notification } from './notifications.entity';
 
+// Same reason as tickets.controller.spec: a real PNG render costs seconds
+// under load, and what it draws is the qrcode package's business.
+jest.mock('qrcode', () => ({
+  toBuffer: jest.fn(async () => Buffer.from('png-bytes')),
+}));
+
 describe('NotificationsService.sendTicketEmail', () => {
   let service: NotificationsService;
   let sendMail: jest.Mock;

@@ -6,7 +6,7 @@ import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import * as bodyParser from 'body-parser'
 import { NestExpressApplication } from '@nestjs/platform-express';
 import { assertRequiredSecrets } from './config/required-secrets';
-import { allowedOrigins } from './config/allowed-origins';
+import { allowedOrigins, corsOrigin } from './config/allowed-origins';
 
 async function bootstrap() {
   // Before anything listens: signing with an empty key fails open.
@@ -67,14 +67,7 @@ async function bootstrap() {
   SwaggerModule.setup('api', app, document)
 
   app.enableCors({
-    origin: (origin, callback) => {
-      if (!origin || allowed.includes(origin)) {
-        callback(null, true);
-        return;
-      }
-
-      callback(new Error(`CORS blocked for origin: ${origin}`), false);
-    },
+    origin: corsOrigin,
     methods: ['GET', 'HEAD', 'PUT', 'PATCH', 'POST', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization', 'Accept', 'Origin', 'X-Requested-With'],
     credentials: true,

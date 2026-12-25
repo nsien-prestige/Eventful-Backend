@@ -1,26 +1,25 @@
-import { BadRequestException, ForbiddenException, Inject, Injectable, Logger, NotFoundException, UnauthorizedException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundException, UnauthorizedException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Event, EventStatus } from 'src/events/events.entity';
 import { Repository } from 'typeorm';
-import { Payment, PaymentStatus } from './payment.entity';
+import { FREE_TIER, Payment, PaymentStatus } from './payment.entity';
 import axios from 'axios';
 import * as crypto from 'crypto'
 import { EventAttendee } from 'src/events/events-entity.entity';
 import 'dotenv/config'
-import { Cache, CACHE_MANAGER } from '@nestjs/cache-manager';
 import { User } from 'src/users/users.entity';
 import { NotificationsService } from 'src/notifications/notifications.service';
 import { issueQrHash } from 'src/tickets/ticket-qr';
 import { frontendBaseUrl, isAllowedOrigin } from 'src/config/allowed-origins';
+
+/** Postgres: unique_violation. */
+const UNIQUE_VIOLATION = '23505';
 
 @Injectable()
 export class PaymentService {
     private readonly logger = new Logger(PaymentService.name)
 
     constructor(
-        @Inject(CACHE_MANAGER)
-        private cache: Cache,
-
         @InjectRepository(Event)
         private eventRepo: Repository<Event>,
 
@@ -225,9 +224,20 @@ export class PaymentService {
             }
         )
 
+        const gateway = res.data.data
+
+        // The webhook cannot reach a local backend and can lag on the live one,
+        // so the buyer's own verify finishes the order when the gateway says
+        // the money arrived. settleOrder does nothing if it is already done.
+        const paymentStatus = await this.settleOrder(payment, {
+            amount: gateway.amount,
+            currency: gateway.currency,
+            status: gateway.status
+        })
+
         return {
-            paymentStatus: payment.status,
-            gatewayStatus: res.data.data.status,
+            paymentStatus,
+            gatewayStatus: gateway.status,
             // The ticket page is reached by publicId; the id is what the QR
             // endpoint takes. Null rather than a 500 if the event is gone: the
             // buyer's callback page handles that.
@@ -241,45 +251,66 @@ export class PaymentService {
         this.verifySignature(rawBody, signature)
 
         if (payload.event !== 'charge.success') return
-        
+
         const { reference, amount, currency, status } = payload.data
+
+        const payment = await this.paymentRepo.findOne({
+            where: { reference },
+            relations: ['event', 'user']
+        })
+
+        if (!payment) return
+
+        await this.settleOrder(payment, { amount, currency, status })
+    }
+
+    /**
+     * The one way an order is completed, from the webhook or from the buyer's
+     * own verify call — Paystack cannot reach a local backend, and live it can
+     * be slow. Idempotent: whichever arrives second finds the order SUCCESS,
+     * or loses the attendee's unique (user, event), and does nothing.
+     */
+    private async settleOrder(
+        payment: Payment,
+        gateway: { amount: number, currency: string, status: string }
+    ): Promise<PaymentStatus> {
+        // Both callers' idempotency rule, in the method that claims it: a
+        // settled order is done, and one dropped as FAILED stays dropped even
+        // if its event goes back on sale before Paystack retries.
+        if (payment.status !== PaymentStatus.PENDING) return payment.status
 
         // The amount alone only means something in the currency it was charged
         // in, and only once the gateway says it settled. Neither can turn true
         // later, so this returns rather than throwing: a 500 would only have
         // Paystack retry a charge that can never pass.
-        if (currency !== 'NGN' || status !== 'success') {
-            this.logger.warn(`Charge ignored: currency ${currency}, status ${status}`)
-            return
+        if (gateway.currency !== 'NGN' || gateway.status !== 'success') {
+            this.logger.warn(
+                `Charge ignored for payment ${payment.id}: currency ${gateway.currency}, status ${gateway.status}`
+            )
+            return payment.status
         }
-
-        // creator comes along so the analytics cache key can be built
-        const payment = await this.paymentRepo.findOne({
-            where: { reference },
-            relations: ['event', 'event.creator', 'user']
-        })
-
-        if (!payment) return
 
         // Both values are in kobo, so they compare directly.
-        if (payment.amount !== amount) {
-            throw new Error('Amount mismatch');
+        if (payment.amount !== gateway.amount) {
+            this.logger.warn(
+                `Charge ignored for payment ${payment.id}: gateway amount does not match the order`
+            )
+            return payment.status
         }
 
-        if (payment.status === PaymentStatus.SUCCESS) return
-
-        // The event closed between init and settlement. The charge went
-        // through, so record that it was dropped instead of leaving a settled
-        // order looking unfinished for ever. Refunds are handled off-system.
-        if (payment.event.status !== EventStatus.ACTIVE) {
+        // The event closed or was deleted between init and settlement. The
+        // charge went through, so record that it was dropped instead of leaving
+        // a settled order looking unfinished for ever, and instead of throwing
+        // in the buyer's face. Refunds are handled off-system.
+        if (!payment.event || payment.event.status !== EventStatus.ACTIVE) {
             payment.status = PaymentStatus.FAILED
             await this.paymentRepo.save(payment)
 
             // Ids only: the reference carries the buyer's user id.
             this.logger.warn(
-                `Settled payment ${payment.id} dropped: event ${payment.event?.id} is ${payment.event?.status}`
+                `Settled payment ${payment.id} dropped: event ${payment.event?.id ?? 'missing'} is ${payment.event?.status ?? 'gone'}`
             )
-            return
+            return payment.status
         }
 
         const alreadyAttending = await this.eventAttendeeRepo.findOne({
@@ -301,16 +332,37 @@ export class PaymentService {
             const id = crypto.randomUUID()
             const qrHash = issueQrHash(id)
 
-            // insert(), not save(): the row is new, and save() with a primary
-            // key already set reads as an update.
-            await this.eventAttendeeRepo.insert({
-                id,
-                user: payment.user,
-                event: payment.event,
-                qrHash
-            })
+            try {
+                // insert(), not save(): the row is new, and save() with a
+                // primary key already set reads as an update.
+                await this.eventAttendeeRepo.insert({
+                    id,
+                    user: payment.user,
+                    event: payment.event,
+                    qrHash
+                })
 
-            issued = { id, qrHash }
+                issued = { id, qrHash }
+            } catch (error) {
+                // The attendee is unique on (user, event): if the webhook and
+                // the buyer's verify race, the loser lands here and must not
+                // issue or mail a second ticket. Anything else is a real fault.
+                if ((error as { code?: string })?.code !== UNIQUE_VIOLATION) throw error
+
+                // 23505 covers this table's other unique column, qrHash, too,
+                // and TypeORM names the (user, event) constraint with a hash of
+                // its own, so the name is no use here. Proving the winner's row
+                // is there is: without it, the order must not read SUCCESS with
+                // no ticket behind it.
+                const winner = await this.eventAttendeeRepo.findOne({
+                    where: {
+                        user: { id: payment.user.id },
+                        event: { id: payment.event.id }
+                    }
+                })
+
+                if (!winner) throw error
+            }
         }
 
         payment.status = PaymentStatus.SUCCESS
@@ -327,12 +379,12 @@ export class PaymentService {
                 to: payment.user.email,
                 attendeeId: issued.id,
                 qrHash: issued.qrHash,
-                tier: payment.ticketTier || 'Free',
+                tier: payment.ticketTier || FREE_TIER,
                 event: payment.event
             }).catch(() => undefined)
         }
 
-        await this.cache.del(`analytics:creator:${payment.event.creator.id}`);
+        return payment.status
     }
 
     private verifySignature(rawBody: Buffer, signature: string) {

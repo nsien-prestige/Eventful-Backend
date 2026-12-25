@@ -1,9 +1,18 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { TicketsController } from './tickets.controller';
+import { TicketsService } from './tickets.service';
+import { ROLES_KEY } from 'src/auth/decorators/roles.decorator';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { EventAttendee } from 'src/events/events-entity.entity';
 import { Payment, PaymentStatus } from 'src/payment/payment.entity';
 import * as QRCode from 'qrcode';
+
+// Rendering a real PNG costs seconds under a loaded Jest worker, and the image
+// is not what these tests are about: ticket-qr.spec.ts covers that end once.
+jest.mock('qrcode', () => ({
+  toDataURL: jest.fn(async (text: string) =>
+    `data:image/png;base64,${Buffer.from(text).toString('base64')}`),
+}));
 import { issueQrHash } from './ticket-qr';
 import {
   BadRequestException,
@@ -27,11 +36,13 @@ describe('TicketsController', () => {
 
   const mockAttendeeRepo = {
     findOne: jest.fn(),
+    find: jest.fn(),
     save: jest.fn(),
   };
 
   const mockPaymentRepo = {
     findOne: jest.fn(),
+    find: jest.fn(),
   };
 
   beforeEach(async () => {
@@ -40,6 +51,8 @@ describe('TicketsController', () => {
     const module: TestingModule = await Test.createTestingModule({
       controllers: [TicketsController],
       providers: [
+        // The real service: 'mine' is its method, reached through the route.
+        TicketsService,
         {
           provide: getRepositoryToken(EventAttendee),
           useValue: mockAttendeeRepo,
@@ -56,6 +69,14 @@ describe('TicketsController', () => {
 
   it('should be defined', () => {
     expect(controller).toBeDefined();
+  });
+
+  it('should let the same roles open a ticket as see it listed', () => {
+    // A creator-role holder saw its ticket in Attending and then got a 403,
+    // rendered as "this ticket isn't on this account".
+    expect(Reflect.getMetadata(ROLES_KEY, TicketsController.prototype.getMyQr)).toEqual(
+      Reflect.getMetadata(ROLES_KEY, TicketsController.prototype.myTickets),
+    );
   });
 
   // =========================
@@ -111,15 +132,14 @@ describe('TicketsController', () => {
       mockAttendeeRepo.findOne.mockResolvedValue(attendee);
       mockPaymentRepo.findOne.mockResolvedValue(null);
 
-      const { qrDataUrl } = await controller.getMyQr(req as any, 'event1');
+      await controller.getMyQr(req as any, 'event1');
 
-      // POST /tickets/scan takes { attendeeId, qrHash }; no QR decoder is
-      // installed, so the same encoder re-encodes that body and the two images
-      // must match byte for byte.
-      const expected = await QRCode.toDataURL(
+      // POST /tickets/scan takes { attendeeId, qrHash }: what the controller
+      // hands the encoder is the part that is ours. Drawing the PNG is the
+      // qrcode package's job, and ticket-qr.spec.ts covers that end once.
+      expect(QRCode.toDataURL).toHaveBeenCalledWith(
         JSON.stringify({ attendeeId: attendee.id, qrHash: 'hash' }),
       );
-      expect(qrDataUrl).toBe(expected);
     });
 
     it('should call a ticket without a paid order free', async () => {
@@ -156,6 +176,107 @@ describe('TicketsController', () => {
       await expect(
         controller.getMyQr({ user: { userId: '1' } } as any, 'event1'),
       ).rejects.toThrow(NotFoundException);
+    });
+  });
+
+  // =========================
+  // myTickets
+  // =========================
+  describe('myTickets', () => {
+    const req = { user: { userId: 'user1' } };
+
+    const soon = new Date(Date.now() + 7 * 86_400_000);
+    const later = new Date(Date.now() + 30 * 86_400_000);
+    const past = new Date(Date.now() - 7 * 86_400_000);
+
+    function attendeeFor(id: string, date: Date, eventId: string) {
+      return {
+        id,
+        scannedAt: null,
+        qrHash: 'hash',
+        event: {
+          id: eventId,
+          publicId: `e-${eventId}`,
+          title: `Event ${eventId}`,
+          date,
+          endDate: date,
+          locationType: 'in-person',
+          venueAddress: 'Lagos',
+          imageUrl: null,
+          status: 'ACTIVE',
+        },
+      };
+    }
+
+    it('should list the caller\'s own tickets, upcoming first', async () => {
+      mockAttendeeRepo.find.mockResolvedValue([
+        attendeeFor('aaaaaaaa-0000-4000-8000-000000000001', past, 'past'),
+        attendeeFor('cccccccc-0000-4000-8000-000000000003', later, 'later'),
+        attendeeFor('bbbbbbbb-0000-4000-8000-000000000002', soon, 'soon'),
+      ]);
+      mockPaymentRepo.find.mockResolvedValue([]);
+
+      const result = await controller.myTickets(req as any);
+
+      expect(result.map((ticket) => ticket.event.id)).toEqual(['soon', 'later', 'past']);
+      expect(mockAttendeeRepo.find).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { user: { id: 'user1' } },
+        }),
+      );
+    });
+
+    it('should return the fields the list needs and nothing secret', async () => {
+      mockAttendeeRepo.find.mockResolvedValue([
+        attendeeFor('bbbbbbbb-0000-4000-8000-000000000002', soon, 'soon'),
+      ]);
+      mockPaymentRepo.find.mockResolvedValue([
+        { event: { id: 'soon' }, ticketTier: 'VIP' },
+      ]);
+
+      const [ticket] = await controller.myTickets(req as any);
+
+      expect(ticket).toEqual({
+        attendeeId: 'bbbbbbbb-0000-4000-8000-000000000002',
+        code: 'BBBBBBBB',
+        tier: 'VIP',
+        scannedAt: null,
+        event: {
+          id: 'soon',
+          publicId: 'e-soon',
+          title: 'Event soon',
+          date: soon,
+          endDate: soon,
+          locationType: 'in-person',
+          venueAddress: 'Lagos',
+          imageUrl: null,
+          status: 'ACTIVE',
+        },
+      });
+      expect(JSON.stringify(ticket)).not.toContain('hash');
+    });
+
+    it('should skip a row whose event is gone rather than fail the list', async () => {
+      mockAttendeeRepo.find.mockResolvedValue([
+        { id: 'aaaaaaaa-0000-4000-8000-000000000001', scannedAt: null, event: null },
+        attendeeFor('bbbbbbbb-0000-4000-8000-000000000002', soon, 'soon'),
+      ]);
+      mockPaymentRepo.find.mockResolvedValue([]);
+
+      const result = await controller.myTickets(req as any);
+
+      expect(result.map((ticket) => ticket.event.id)).toEqual(['soon']);
+    });
+
+    it('should call a ticket with no settled order free', async () => {
+      mockAttendeeRepo.find.mockResolvedValue([
+        attendeeFor('bbbbbbbb-0000-4000-8000-000000000002', soon, 'soon'),
+      ]);
+      mockPaymentRepo.find.mockResolvedValue([]);
+
+      const [ticket] = await controller.myTickets(req as any);
+
+      expect(ticket.tier).toBe('Free');
     });
   });
 
