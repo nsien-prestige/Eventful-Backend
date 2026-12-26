@@ -1,4 +1,4 @@
-import { allowedOrigins, frontendBaseUrl, isAllowedOrigin } from './allowed-origins';
+import { allowedOrigins, corsOrigin, frontendBaseUrl, isAllowedOrigin } from './allowed-origins';
 
 describe('allowed origins', () => {
   afterEach(() => {
@@ -41,5 +41,26 @@ describe('allowed origins', () => {
 
   it('should return nothing when neither is set', () => {
     expect(frontendBaseUrl()).toBe('');
+  });
+
+  describe('corsOrigin', () => {
+    it('should allow a listed origin and a request with none', () => {
+      const callback = jest.fn();
+
+      corsOrigin('http://localhost:5173', callback);
+      corsOrigin(undefined, callback);
+
+      expect(callback).toHaveBeenNthCalledWith(1, null, true);
+      expect(callback).toHaveBeenNthCalledWith(2, null, true);
+    });
+
+    it('should refuse an unlisted origin without raising an error', () => {
+      const callback = jest.fn();
+
+      corsOrigin('http://localhost:5199', callback);
+
+      // An Error here makes every preflight from that port a 500.
+      expect(callback).toHaveBeenCalledWith(null, false);
+    });
   });
 });

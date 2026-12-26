@@ -5,7 +5,6 @@ import { Event, EventStatus } from 'src/events/events.entity';
 import { Payment, PaymentStatus } from './payment.entity';
 import { EventAttendee } from 'src/events/events-entity.entity';
 import { User } from 'src/users/users.entity';
-import { CACHE_MANAGER } from '@nestjs/cache-manager';
 import { NotificationsService } from 'src/notifications/notifications.service';
 import axios from 'axios';
 import * as crypto from 'crypto';
@@ -40,10 +39,6 @@ describe('PaymentService', () => {
     findOne: jest.fn(),
   };
 
-  const mockCache = {
-    del: jest.fn(),
-  };
-
   const mockNotifications = {
     sendTicketEmail: jest.fn(),
   };
@@ -67,7 +62,6 @@ describe('PaymentService', () => {
         { provide: getRepositoryToken(Payment), useValue: mockPaymentRepo },
         { provide: getRepositoryToken(EventAttendee), useValue: mockAttendeeRepo },
         { provide: getRepositoryToken(User), useValue: mockUserRepo },
-        { provide: CACHE_MANAGER, useValue: mockCache },
         { provide: NotificationsService, useValue: mockNotifications },
       ],
     }).compile();
@@ -412,6 +406,169 @@ describe('PaymentService', () => {
       });
     });
 
+    /**
+     * Paystack's webhook cannot reach a local backend, and can be slow or
+     * misconfigured live, so verify has to be able to finish the order itself.
+     */
+    describe('completing a pending order', () => {
+      function stubPendingOrder() {
+        const payment = {
+          id: 'payment1',
+          reference: 'ref',
+          amount: 5_000_000,
+          status: PaymentStatus.PENDING,
+          ticketTier: 'VIP',
+          user: { id: 'user1', email: 'buyer@test.com' },
+          event: {
+            id: 'event1',
+            publicId: 'moonrise',
+            // No creator: the column is nullable and settlement never reads it.
+            status: EventStatus.ACTIVE,
+          },
+        };
+
+        mockPaymentRepo.findOne.mockResolvedValue(payment);
+        mockPaymentRepo.save.mockResolvedValue({});
+        mockAttendeeRepo.findOne.mockResolvedValue(null);
+        mockAttendeeRepo.insert.mockResolvedValue({});
+        mockNotifications.sendTicketEmail.mockResolvedValue(undefined);
+
+        return payment;
+      }
+
+      function gatewaySays(status: string, amount = 5_000_000, currency = 'NGN') {
+        (axios.get as jest.Mock).mockResolvedValue({
+          data: { data: { status, amount, currency } },
+        });
+      }
+
+      it('should issue the ticket when the gateway says the money arrived', async () => {
+        stubPendingOrder();
+        gatewaySays('success');
+
+        const result = await service.verifyPayment('ref', 'user1');
+
+        expect(mockAttendeeRepo.insert).toHaveBeenCalledTimes(1);
+        expect(mockPaymentRepo.save).toHaveBeenCalledWith(
+          expect.objectContaining({ status: PaymentStatus.SUCCESS }),
+        );
+        expect(mockNotifications.sendTicketEmail).toHaveBeenCalledTimes(1);
+        // The page's success branch reads this, not the gateway's word.
+        expect(result.paymentStatus).toBe(PaymentStatus.SUCCESS);
+      });
+
+      it('should settle an order whose event has no creator', async () => {
+        stubPendingOrder();
+        gatewaySays('success');
+
+        const result = await service.verifyPayment('ref', 'user1');
+
+        // Event.creator is nullable, and settlement has no use for it.
+        expect(result.paymentStatus).toBe(PaymentStatus.SUCCESS);
+        expect(mockAttendeeRepo.insert).toHaveBeenCalledTimes(1);
+      });
+
+      it('should not break the buyer\'s verify when the event is gone', async () => {
+        const payment = stubPendingOrder();
+        (payment as { event: unknown }).event = null;
+        gatewaySays('success');
+
+        const result = await service.verifyPayment('ref', 'user1');
+
+        expect(mockAttendeeRepo.insert).not.toHaveBeenCalled();
+        expect(mockNotifications.sendTicketEmail).not.toHaveBeenCalled();
+        expect(result.paymentStatus).toBe(PaymentStatus.FAILED);
+        expect(result.event).toBeNull();
+      });
+
+      it('should not settle the order when a unique violation is not the attendee race', async () => {
+        stubPendingOrder();
+        gatewaySays('success');
+        // Postgres reports every unique violation as 23505; only one of this
+        // table's constraints means "this buyer already has a ticket".
+        mockAttendeeRepo.insert.mockRejectedValue({ code: '23505' });
+        mockAttendeeRepo.findOne.mockResolvedValue(null);
+
+        await expect(service.verifyPayment('ref', 'user1')).rejects.toMatchObject({
+          code: '23505',
+        });
+
+        // A charged buyer with no ticket must not read as settled.
+        expect(mockPaymentRepo.save).not.toHaveBeenCalled();
+        expect(mockNotifications.sendTicketEmail).not.toHaveBeenCalled();
+      });
+
+      it('should settle without a second ticket when the race is lost', async () => {
+        const payment = stubPendingOrder();
+        gatewaySays('success');
+        mockAttendeeRepo.insert.mockRejectedValue({ code: '23505' });
+        // Nothing before the insert, the winner's row after it.
+        mockAttendeeRepo.findOne
+          .mockResolvedValueOnce(null)
+          .mockResolvedValueOnce({ id: 'attendee1' });
+
+        const result = await service.verifyPayment('ref', 'user1');
+
+        expect(result.paymentStatus).toBe(PaymentStatus.SUCCESS);
+        expect(payment.status).toBe(PaymentStatus.SUCCESS);
+        expect(mockNotifications.sendTicketEmail).not.toHaveBeenCalled();
+      });
+
+      it('should do nothing when the webhook got there first', async () => {
+        const payment = stubPendingOrder();
+        payment.status = PaymentStatus.SUCCESS;
+        gatewaySays('success');
+
+        const result = await service.verifyPayment('ref', 'user1');
+
+        expect(mockAttendeeRepo.insert).not.toHaveBeenCalled();
+        expect(mockNotifications.sendTicketEmail).not.toHaveBeenCalled();
+        expect(result.paymentStatus).toBe(PaymentStatus.SUCCESS);
+      });
+
+      it('should issue once when verify runs first and the webhook follows', async () => {
+        const payment = stubPendingOrder();
+        gatewaySays('success');
+
+        await service.verifyPayment('ref', 'user1');
+        // The webhook then arrives for the same, now settled, order.
+        await service.handlePaystackWebhook(
+          { event: 'charge.success', data: { reference: 'ref', amount: 5_000_000, currency: 'NGN', status: 'success' } },
+          crypto
+            .createHmac('sha512', process.env.PAYSTACK_SECRET_KEY!)
+            .update(Buffer.from(JSON.stringify({ event: 'charge.success', data: { reference: 'ref', amount: 5_000_000, currency: 'NGN', status: 'success' } })))
+            .digest('hex'),
+          Buffer.from(JSON.stringify({ event: 'charge.success', data: { reference: 'ref', amount: 5_000_000, currency: 'NGN', status: 'success' } })),
+        );
+
+        expect(payment.status).toBe(PaymentStatus.SUCCESS);
+        expect(mockAttendeeRepo.insert).toHaveBeenCalledTimes(1);
+        expect(mockNotifications.sendTicketEmail).toHaveBeenCalledTimes(1);
+      });
+
+      it('should not complete an order the gateway charged differently', async () => {
+        stubPendingOrder();
+        gatewaySays('success', 1_000);
+
+        const result = await service.verifyPayment('ref', 'user1');
+
+        expect(mockAttendeeRepo.insert).not.toHaveBeenCalled();
+        expect(result.paymentStatus).toBe(PaymentStatus.PENDING);
+      });
+
+      it('should leave an order the gateway has not settled alone', async () => {
+        stubPendingOrder();
+        gatewaySays('pending');
+
+        const result = await service.verifyPayment('ref', 'user1');
+
+        expect(mockAttendeeRepo.insert).not.toHaveBeenCalled();
+        expect(mockNotifications.sendTicketEmail).not.toHaveBeenCalled();
+        expect(result.paymentStatus).toBe(PaymentStatus.PENDING);
+        expect(result.gatewayStatus).toBe('pending');
+      });
+    });
+
     it('should refuse a reference that belongs to another buyer', async () => {
       mockPaymentRepo.findOne.mockResolvedValue({
         status: PaymentStatus.SUCCESS,
@@ -440,7 +597,7 @@ describe('PaymentService', () => {
         status: PaymentStatus.PENDING,
         ticketTier: 'VIP',
         user: { id: 'user1', email: 'buyer@test.com' },
-        event: { id: 'event1', status: EventStatus.ACTIVE, creator: { id: 'creator1' } },
+        event: { id: 'event1', status: EventStatus.ACTIVE },
       });
       mockPaymentRepo.save.mockResolvedValue({});
       mockAttendeeRepo.findOne.mockResolvedValue(null);
@@ -522,6 +679,24 @@ describe('PaymentService', () => {
       expect(mockAttendeeRepo.insert).not.toHaveBeenCalled();
     });
 
+    it('should not re-settle an order that was already dropped', async () => {
+      stubPaidOrder();
+      mockPaymentRepo.findOne.mockResolvedValue({
+        reference: 'ref',
+        amount: 5_000_000,
+        // Dropped because the event had closed; a retry must not revive it,
+        // even if the event has since gone back on sale.
+        status: PaymentStatus.FAILED,
+        user: { id: 'user1', email: 'buyer@test.com' },
+        event: { id: 'event1', status: EventStatus.ACTIVE },
+      });
+
+      await signedCall(charge);
+
+      expect(mockAttendeeRepo.insert).not.toHaveBeenCalled();
+      expect(mockPaymentRepo.save).not.toHaveBeenCalled();
+    });
+
     it('should settle the order before it waits on any mail server', async () => {
       stubPaidOrder();
       const order: string[] = [];
@@ -539,6 +714,33 @@ describe('PaymentService', () => {
       // SMTP between the insert and the status write widens the window where a
       // paid buyer has a ticket and an order that still reads PENDING.
       expect(order).toEqual(['save', 'email']);
+    });
+
+    it('should issue once when the webhook runs first and verify follows', async () => {
+      const payment = {
+        id: 'payment1',
+        reference: 'ref',
+        amount: 5_000_000,
+        status: PaymentStatus.PENDING,
+        ticketTier: 'VIP',
+        user: { id: 'user1', email: 'buyer@test.com' },
+        event: { id: 'event1', publicId: 'moonrise', status: EventStatus.ACTIVE },
+      };
+
+      mockPaymentRepo.findOne.mockResolvedValue(payment);
+      mockPaymentRepo.save.mockResolvedValue({});
+      mockAttendeeRepo.findOne.mockResolvedValue(null);
+      mockAttendeeRepo.insert.mockResolvedValue({});
+      mockNotifications.sendTicketEmail.mockResolvedValue(undefined);
+      (axios.get as jest.Mock).mockResolvedValue({
+        data: { data: { status: 'success', amount: 5_000_000, currency: 'NGN' } },
+      });
+
+      await signedCall(charge);
+      await service.verifyPayment('ref', 'user1');
+
+      expect(mockAttendeeRepo.insert).toHaveBeenCalledTimes(1);
+      expect(mockNotifications.sendTicketEmail).toHaveBeenCalledTimes(1);
     });
 
     it('should email the ticket once it is issued', async () => {
@@ -578,7 +780,7 @@ describe('PaymentService', () => {
         amount: 5_000_000,
         status: PaymentStatus.PENDING,
         user: { id: 'user1' },
-        event: { id: 'event1', status: EventStatus.CANCELLED, creator: { id: 'creator1' } },
+        event: { id: 'event1', status: EventStatus.CANCELLED },
       });
 
       await signedCall(charge);

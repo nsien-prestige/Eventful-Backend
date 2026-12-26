@@ -40,3 +40,21 @@ export function frontendBaseUrl(): string {
 
     return configured.replace(/\/$/, '')
 }
+
+/**
+ * The CORS origin check. A blocked origin is answered with no CORS headers
+ * (the browser then blocks it), not an error, which would make every preflight
+ * a 500.
+ *
+ * A simple cross-origin request is not preflighted, so a refused origin's
+ * handler still runs server-side; it just cannot read the reply. That is safe
+ * only because auth is a Bearer token no attacker page can attach. If the
+ * session ever moves to a cookie, this and the side-effecting
+ * GET /payment/verify/:reference become a live CSRF together.
+ */
+export function corsOrigin(
+    origin: string | undefined,
+    callback: (error: Error | null, allow: boolean) => void,
+): void {
+    callback(null, !origin || isAllowedOrigin(origin))
+}

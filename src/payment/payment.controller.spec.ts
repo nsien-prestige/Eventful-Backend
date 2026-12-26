@@ -1,6 +1,11 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { PaymentController } from './payment.controller';
 import { PaymentService } from './payment.service';
+import { minutes } from '@nestjs/throttler';
+
+// @Throttle's metadata keys. The package does not export its constants.
+const THROTTLER_LIMIT = 'THROTTLER:LIMIT';
+const THROTTLER_TTL = 'THROTTLER:TTL';
 
 describe('PaymentController', () => {
   let controller: PaymentController;
@@ -64,5 +69,14 @@ describe('PaymentController', () => {
 
     expect(service.verifyPayment).toHaveBeenCalledWith('ref', 'user1');
     expect(result.gatewayStatus).toBe('success');
+  });
+
+  it('should throttle verify, which writes and calls Paystack per request', () => {
+    const verify = PaymentController.prototype.verifyPayment;
+
+    // The global 100/minute would let one account drive 100 outbound calls
+    // with the live key, each settling an order and sending mail.
+    expect(Reflect.getMetadata(`${THROTTLER_LIMIT}default`, verify)).toBe(20);
+    expect(Reflect.getMetadata(`${THROTTLER_TTL}default`, verify)).toBe(minutes(1));
   });
 });
